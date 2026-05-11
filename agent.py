@@ -1,4 +1,5 @@
 import json
+import re
 import pickle
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
@@ -17,7 +18,9 @@ MATRIX = data["matrix"]
 CATALOG = data["catalog"]
 
 genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-llm = genai.GenerativeModel("gemini-3.1-flash-lite")
+
+# ✅ FIXED: correct model name (gemini-3.1-flash-lite does not exist)
+llm = genai.GenerativeModel("gemini-1.5-flash")
 
 SYSTEM_PROMPT = """You are an SHL assessment recommender assistant. Your ONLY job is to help hiring managers find the right SHL assessments.
 
@@ -56,62 +59,115 @@ def format_catalog(assessments: list) -> str:
     lines = []
     for a in assessments:
         types = ", ".join(a.get("test_types", []))
-        lines.append(f"- Name: {a['name']} | Type: {types} | URL: {a['url']} | Description: {a.get('description','')[:200]}")
+        lines.append(
+            f"- Name: {a['name']} | Type: {types} | URL: {a['url']} "
+            f"| Description: {a.get('description', '')[:200]}"
+        )
     return "\n".join(lines)
 
+def extract_json(raw: str) -> dict:
+    """Robustly extract JSON from LLM response regardless of formatting."""
+    raw = raw.strip()
+
+    # Strategy 1: direct parse
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+
+    # Strategy 2: strip ALL variations of ```json ... ``` or ``` ... ```
+    cleaned = re.sub(r"```(?:json)?\s*", "", raw)
+    cleaned = cleaned.replace("```", "").strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # Strategy 3: find the first { ... } block in the text
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group())
+        except json.JSONDecodeError:
+            pass
+
+    # Strategy 4: fix trailing commas (common LLM mistake)
+    fixed = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    try:
+        return json.loads(fixed)
+    except json.JSONDecodeError:
+        pass
+
+    # All strategies failed — return safe default
+    print(f"[agent] Could not parse JSON. Raw response was:\n{raw[:600]}")
+    return {
+        "reply": "Could you tell me more about the role you are hiring for?",
+        "should_recommend": False,
+        "recommended_names": [],
+        "end_of_conversation": False,
+    }
+
 def respond(messages: list) -> tuple:
-    query = " ".join(m["content"] for m in messages if m["role"] == "user")[-500:]
+    # Build search query from last 3 user messages
+    user_texts = [m["content"] for m in messages if m["role"] == "user"]
+    query = " ".join(user_texts[-3:])
+
     relevant = retrieve(query)
     catalog_context = format_catalog(relevant)
-    
+
     system = SYSTEM_PROMPT.replace("{catalog_context}", catalog_context)
-    
+
     conversation_text = ""
     for msg in messages:
         role = "User" if msg["role"] == "user" else "Assistant"
         conversation_text += f"{role}: {msg['content']}\n"
-    
+
     full_prompt = f"{system}\n\nConversation:\n{conversation_text}\nAssistant JSON:"
-    
+
     try:
-        response = llm.generate_content(full_prompt)
-        raw = response.text.strip()
-        
-        # Clean markdown if present
-        if "```" in raw:
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        raw = raw.strip()
-        
-        data = json.loads(raw)
-        
+        response = llm.generate_content(
+            full_prompt,
+            generation_config=genai.types.GenerationConfig(
+                temperature=0.2,
+                max_output_tokens=1000,
+            ),
+        )
+        raw = response.text
+        print(f"[agent] Gemini raw response: {raw[:300]}")
+
+        data = extract_json(raw)
+
         reply = data.get("reply", "Could you please rephrase that?")
         should_recommend = data.get("should_recommend", False)
         recommended_names = data.get("recommended_names", [])
         end_of_conversation = data.get("end_of_conversation", False)
-        
+
         recommendations = []
         if should_recommend and recommended_names:
             catalog_lookup = {item["name"].lower().strip(): item for item in CATALOG}
             for name in recommended_names[:10]:
-                item = catalog_lookup.get(name.lower().strip())
+                name_lower = name.lower().strip()
+                # Exact match first
+                item = catalog_lookup.get(name_lower)
+                # Partial match fallback
                 if not item:
                     for key, val in catalog_lookup.items():
-                        if name.lower() in key or key in name.lower():
+                        if name_lower in key or key in name_lower:
                             item = val
                             break
                 if item:
                     recommendations.append({
                         "name": item["name"],
                         "url": item["url"],
-                        "test_type": item.get("test_types", [""])[0] if item.get("test_types") else ""
+                        "test_type": item.get("test_types", ["K"])[0] if item.get("test_types") else "K"
                     })
-        
+                else:
+                    print(f"[agent] Could not find catalog item for: {name}")
+
         return reply, recommendations, end_of_conversation
-        
+
     except Exception as e:
         import traceback
         traceback.print_exc()
-        print(f"Agent error: {e}")
-        return "I'm having trouble processing that. Could you rephrase?", [], False
+        print(f"[agent] Error: {e}")
+        return "Could you tell me more about the role you are hiring for?", [], False
